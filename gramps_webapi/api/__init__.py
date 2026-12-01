@@ -122,6 +122,7 @@ from .resources.objects import (
 )
 from .resources.ocr import MediaOcrResource
 from .resources.oidc import (
+    OIDCAccessTokenExchangeResource,
     OIDCCallbackResource,
     OIDCConfigResource,
     OIDCLinkCompleteResource,
@@ -352,6 +353,12 @@ register_endpt(
     tags=["OIDC"],
 )
 register_endpt(OIDCLogoutResource, "/oidc/logout/", "oidclogoutresource", tags=["OIDC"])
+register_endpt(
+    OIDCAccessTokenExchangeResource,
+    "/oidc/exchange/",
+    "oidcaccesstokenexchangeresource",
+    tags=["OIDC"],
+)
 register_endpt(OIDCLinkResource, "/oidc/link/", "oidclinkresource", tags=["OIDC"])
 register_endpt(
     OIDCLinkCompleteResource,

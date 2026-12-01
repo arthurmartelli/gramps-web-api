@@ -21,6 +21,7 @@
 
 import base64
 import hashlib
+import json
 import logging
 import re
 import secrets
@@ -63,6 +64,7 @@ from ..ratelimiter import limiter
 from ..util import abort_with_message, get_config, tree_exists
 from . import FreshProtectedResource, ProtectedResource, Resource
 from .schemas import (
+    OIDCAccessTokenExchangeSchema,
     OIDCConfigSchema,
     OIDCLinkCompleteSchema,
     OIDCLinkedSchema,
@@ -72,7 +74,7 @@ from .schemas import (
     OIDCTokenExchangeSchema,
     OIDCTokensSchema,
 )
-from .token import get_tokens, get_tree_id_and_permissions
+from .token import get_tokens, get_tree_id_and_permissions, issue_access_token
 
 logger = logging.getLogger(__name__)
 
@@ -781,6 +783,99 @@ class OIDCTokenExchangeResource(Resource):
 
         logger.debug("OIDC token exchange successful, code consumed")
         return response_data
+
+
+def _exchange_audiences() -> list[str]:
+    """Return the client IDs whose access tokens /oidc/exchange/ takes.
+
+    Set as a JSON list, like OIDC_ALLOWED_REDIRECT_URIS. Empty, the default,
+    turns the exchange off.
+    """
+    value = get_config("OIDC_EXCHANGE_AUDIENCES")
+    if not value:
+        return []
+    if not isinstance(value, list) or not all(
+        isinstance(audience, str) and audience for audience in value
+    ):
+        logger.error("OIDC_EXCHANGE_AUDIENCES must be a JSON list of client IDs")
+        abort_with_message(500, "OIDC_EXCHANGE_AUDIENCES must be a list of client IDs")
+    return value
+
+
+def _token_audiences(token: str) -> set[str]:
+    """Return the clients a JWT access token was issued to, by aud and azp.
+
+    The claims are read without checking the signature, so this may only be
+    called once the provider accepted the token: then it issued this exact
+    token, claims included. An opaque token has none.
+    """
+    try:
+        payload = token.split(".")[1]
+        claims = json.loads(
+            base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+        )
+    except (IndexError, ValueError):
+        return set()
+    if not isinstance(claims, dict):
+        return set()
+    audience = claims.get("aud")
+    audiences = set(audience) if isinstance(audience, list) else {audience}
+    audiences.add(claims.get("azp"))
+    return {audience for audience in audiences if isinstance(audience, str)}
+
+
+class OIDCAccessTokenExchangeResource(Resource):
+    """Resource for exchanging a provider's access token for one of ours."""
+
+    @limiter.limit("60/minute")
+    @api_blueprint.response(200, OIDCTokensSchema())
+    @api_blueprint.arguments(OIDCAccessTokenExchangeSchema, location="json")
+    def post(self, args):
+        """Exchange an OIDC provider's access token for an access token.
+
+        For a service that acts for the user who signed in to it, such as an
+        MCP server: it passes on the token the provider issued to its client
+        and gets one for the account linked to that identity, with the
+        account's permissions. Only tokens issued to the clients in
+        OIDC_EXCHANGE_AUDIENCES are taken, and no account is created. There is
+        no refresh token: the service exchanges again when this one expires.
+        """
+        audiences = _exchange_audiences()
+        if not is_oidc_enabled() or not audiences:
+            abort_with_message(404, "OIDC token exchange is not enabled")
+
+        provider_id = args["provider"]
+        if provider_id is None:
+            providers = get_available_oidc_providers()
+            provider_id = providers[0] if len(providers) == 1 else None
+        oidc_client, _ = _get_oidc_client(provider_id)
+
+        token = args["token"]
+        try:
+            userinfo = dict(
+                oidc_client.userinfo(
+                    token={"access_token": token, "token_type": "Bearer"}
+                )
+            )
+        except Exception:  # pylint: disable=broad-except
+            logger.info("Provider '%s' refused a token to exchange", provider_id)
+            abort_with_message(401, "Invalid access token")
+
+        if not _token_audiences(token) & set(audiences):
+            abort_with_message(403, "Tokens issued to this client cannot be exchanged")
+
+        subject = userinfo.get(get_config("OIDC_EXCHANGE_SUBJECT_CLAIM") or "sub")
+        user_id = (
+            get_oidc_account(provider_id, subject) if isinstance(subject, str) else None
+        )
+        if user_id is None:
+            abort_with_message(403, "No account is linked to this identity")
+        user_details = get_user_details(get_name(user_id))
+        if not user_details or user_details["role"] is None or user_details["role"] < 0:
+            abort_with_message(403, "User account is disabled")
+
+        tokens = issue_access_token(str(user_id))
+        return {"access_token": tokens["access_token"], "token_type": "Bearer"}
 
 
 class OIDCConfigResource(Resource):

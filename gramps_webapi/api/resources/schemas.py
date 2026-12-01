@@ -2033,6 +2033,27 @@ class OIDCTokenExchangeSchema(_Base):
     )
 
 
+class OIDCAccessTokenExchangeSchema(_Base):
+    """Body of a POST to the /oidc/exchange/ endpoint."""
+
+    token = fields.Str(
+        required=True,
+        validate=validate.Length(min=1),
+        load_only=True,
+        metadata={
+            "description": "An access token the OIDC provider issued to one of"
+            " the clients listed in OIDC_EXCHANGE_AUDIENCES."
+        },
+    )
+    provider = fields.Str(
+        load_default=None,
+        metadata={
+            "description": "The provider that issued the token. Optional when"
+            " only one provider is configured."
+        },
+    )
+
+
 class OIDCLinkSchema(_Base):
     """Body of a POST to /oidc/link/."""
 
